@@ -8,181 +8,105 @@ pipeline {
         IMAGE_REPO = "localhost:5001"
         GIT_REPO_NAME = "devops-cd-manifests"
         GIT_USER_NAME = "manchido"
-       
+        MANIFEST_DIR = "devops-cd-manifests"
     }
 
-    tools { 
-        maven 'maven-3.8.6' 
+    tools {
+        maven 'maven-3.8.6'
     }
+
     stages {
-       
-        stage ('Build & JUnit Test') {
+        stage('Build & JUnit Test') {
             steps {
-                sh 'mvn clean install' 
+                sh 'mvn clean install'
             }
         }
 
-        stage('SonarQube Analysis'){
-            steps{
+        stage('SonarQube Analysis') {
+            steps {
                 withSonarQubeEnv('SonarQube-server') {
-                        sh '''mvn clean verify sonar:sonar \
+                    sh '''mvn clean verify sonar:sonar \
                         -Dsonar.projectKey=gitops-with-argocd \
                         -Dsonar.projectName='gitops-with-argocd' \
-                        -Dsonar.host.url=$sonarurl \
-                        -Dsonar.login=$sonarlogin'''
+                        -Dsonar.host.url=$SONAR_HOST_URL \
+                        -Dsonar.token=$SONAR_AUTH_TOKEN'''
                 }
             }
         }
 
         stage("Quality Gate") {
             steps {
-              timeout(time: 1, unit: 'HOURS') {
-                waitForQualityGate abortPipeline: true
-              }
-            }
-        }
-        
-        stage('Deploy to Artifactory') {
-            environment {
-                // Define the target repository in Artifactory
-                TARGET_REPO = 'my-local-repo'
-            }
-            
-            steps {
-                script {
-                    try {
-                        def server = Artifactory.newServer url: 'http://13.232.95.58:8082/artifactory', credentialsId: 'jfrog-cred'
-                        def uploadSpec = """{
-                            "files": [
-                                {
-                                    "pattern": "target/*.jar",
-                                    "target": "${TARGET_REPO}/"
-                                }
-                            ]
-                        }"""
-                        
-                        server.upload(uploadSpec)
-                    } catch (Exception e) {
-                        error("Failed to deploy artifacts to Artifactory: ${e.message}")
-                    }
+                timeout(time: 1, unit: 'HOURS') {
+                    waitForQualityGate abortPipeline: true
                 }
             }
         }
-        
-        stage('Docker  Build') {
+
+        stage('Upload jar to Nexus') {
             steps {
-               
-      	         sh 'docker build -t ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT} .'
-                
+                withVault(configuration: [skipSslVerification: true, timeout: 60, vaultCredentialId: 'vault-token', vaultUrl: 'http://127.0.0.1:8200'], vaultSecrets: [[path: 'secrets/creds/nexus', secretValues: [[vaultKey: 'username', envVar: 'NEXUS_USER'], [vaultKey: 'password', envVar: 'NEXUS_PASS']]]]) {
+                    sh 'curl -sf -u "$NEXUS_USER:$NEXUS_PASS" --upload-file target/insure-me-1.0.jar http://localhost:8081/repository/raw-hosted/insure-me/insure-me-1.0.jar'
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                sh 'docker build -t ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT} .'
             }
         }
 
         stage('Docker Image Scan') {
             steps {
-      	        sh ' trivy image --format template --template "@/usr/local/share/trivy/templates/html.tpl" -o report.html ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT} '
+                sh 'trivy image --format json --output report.json ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}'
             }
-        }    
-        
-        stage('Upload Scan report to AWS S3') {
-              steps {
-                  
-                //  sh 'aws configure set aws_access_key_id "$AWS_ACCESS_KEY_ID"  && aws configure set aws_secret_access_key "$AWS_ACCESS_KEY_SECRET"  && aws configure set region ap-south-1  && aws configure set output "json"' 
-                  sh 'aws s3 cp report.html s3://devops-mastepiece/'
-              }
         }
-        
-        stage ('Docker Image Push') {
+
+        stage('Archive Trivy report') {
             steps {
-                withVault(configuration: [skipSslVerification: true, timeout: 60, vaultCredentialId: 'vault-token', vaultUrl: 'http://13.232.53.209:8200'], vaultSecrets: [[path: 'secrets/creds/docker', secretValues: [[vaultKey: 'username'], [vaultKey: 'password']]]]) {
-                    
-                    sh "docker login -u ${username} -p ${password} "
-                    sh 'docker push ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}'
-                    sh 'docker rmi  ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}'
-                    
-                }
+                archiveArtifacts artifacts: 'report.json', fingerprint: true
             }
         }
-        
-        stage('Clone/Pull k8s deployment Repo') {
+
+        stage('Docker Image Push') {
+            steps {
+                sh 'docker push ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}'
+            }
+        }
+
+        stage('Clone/Pull k8s deployment repo') {
             steps {
                 script {
-                    if (fileExists('DevOps_MasterPiece-CD-with-argocd')) {
-
-                        echo 'Cloned repo already exists - Pulling latest changes'
-
-                        dir("DevOps_MasterPiece-CD-with-argocd") {
-                          sh 'git pull'
+                    if (fileExists("${MANIFEST_DIR}")) {
+                        dir("${MANIFEST_DIR}") {
+                            sh 'git pull'
                         }
-
                     } else {
-                        echo 'Repo does not exists - Cloning the repo'
-                        sh 'git clone -b feature https://github.com/praveensirvi1212/DevOps_MasterPiece-CD-with-argocd.git'
+                        sh "git clone https://github.com/${GIT_USER_NAME}/${GIT_REPO_NAME}.git ${MANIFEST_DIR}"
                     }
                 }
             }
         }
-        
-        stage('Update deployment Manifest') {
+
+        stage('Update deployment manifest') {
             steps {
-                dir("DevOps_MasterPiece-CD-with-argocd/yamls") {
-                    sh 'sed -i "s#praveensirvi.*#${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}#g" deployment.yaml'
+                dir("${MANIFEST_DIR}/yamls") {
+                    sh "sed -i '' 's#image: localhost:5001/spring-app.*#image: ${IMAGE_REPO}/${NAME}:${VERSION}-${GIT_COMMIT}#' deployment.yaml"
                     sh 'cat deployment.yaml'
                 }
             }
         }
-        
-        stage('Commit & Push changes to feature branch') {
+
+        stage('Commit & push manifest change') {
             steps {
                 withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
-                    dir("DevOps_MasterPiece-CD-with-argocd/yamls") {
-                        sh "git config --global user.email 'praveen@gmail.com'"
-                        sh 'git remote set-url origin https://${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME}'
-                        sh 'git checkout feature'
-                        sh 'git add deployment.yaml'
-                        sh "git commit -am 'Updated image version for Build- ${VERSION}-${GIT_COMMIT}'"
-                        sh 'git push origin feature'
+                    dir("${MANIFEST_DIR}") {
+                        sh 'git add yamls/deployment.yaml'
+                        sh "git commit -m 'Update image to ${VERSION}-${GIT_COMMIT}'"
+                        sh 'git push https://${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME}.git main'
                     }
-                }    
+                }
             }
         }
-        
-        stage('Raise PR') {
-            steps {
-                withCredentials([string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN')]) {
-                    dir("DevOps_MasterPiece-CD-with-argocd/yamls") {
-                        sh '''
-                            set +u
-                            unset GITHUB_TOKEN
-                            gh auth login --with-token < token.txt
-                            
-                        '''
-                        sh 'git branch'
-                        sh 'git checkout feature'
-                        sh "gh pr create -t 'image tag updated' -b 'check and merge it'"
-                    }
-                }    
-            }
-        } 
-    }
-
-    post{
-        always{
-            sendSlackNotifcation()
-            }
-        }
-}
-
-def sendSlackNotifcation()
-{
-    if ( currentBuild.currentResult == "SUCCESS" ) {
-        buildSummary = "Job_name: ${env.JOB_NAME}\n Build_id: ${env.BUILD_ID} \n Status: *SUCCESS*\n Build_url: ${BUILD_URL}\n Job_url: ${JOB_URL} \n"
-        slackSend( channel: "#devops", token: 'slack-token', color: 'good', message: "${buildSummary}")
-    }
-    else {
-        buildSummary = "Job_name: ${env.JOB_NAME}\n Build_id: ${env.BUILD_ID} \n Status: *FAILURE*\n Build_url: ${BUILD_URL}\n Job_url: ${JOB_URL}\n  \n "
-        slackSend( channel: "#devops", token: 'slack-token', color : "danger", message: "${buildSummary}")
     }
 }
-
-
-
