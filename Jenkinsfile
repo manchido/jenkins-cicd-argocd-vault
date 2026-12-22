@@ -45,7 +45,7 @@ pipeline {
         stage('Upload jar to Nexus') {
             steps {
                 withVault(configuration: [skipSslVerification: true, timeout: 60, vaultCredentialId: 'vault-token', vaultUrl: 'http://127.0.0.1:8200'], vaultSecrets: [[path: 'secrets/creds/nexus', engineVersion: 1, secretValues: [[vaultKey: 'username', envVar: 'NEXUS_USER'], [vaultKey: 'password', envVar: 'NEXUS_PASS']]]]) {
-                    sh 'curl -sf -u "$NEXUS_USER:$NEXUS_PASS" --upload-file target/insure-me-1.0.jar http://localhost:8081/repository/raw-hosted/insure-me/insure-me-1.0.jar'
+                    sh 'curl -sf -u "$NEXUS_USER:$NEXUS_PASS" --upload-file target/insure-me-1.0.jar http://localhost:8081/repository/raw-hosted/insure-me/insure-me-1.0-${VERSION}.jar'
                 }
             }
         }
